@@ -12,33 +12,77 @@ import torchvision
 import torch.nn.functional as F
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
 from tqdm import tqdm
 import cv2
-import pydicom
-import sklearn
-import sklearn.metrics
-import transformers
+from pathlib import Path
 
+# pydicom, matplotlib, scikit-learn and transformers are imported where they
+# are used (DICOM input, view visualisation, the text encoder) so that MP4
+# inference needs only torch / torchvision / opencv / pandas.
 
 # Local module imports
 import utils
 
+# assets/ ships with the repo; model_data/ is downloaded separately and may
+# live anywhere (ECHOPRIME_MODEL_DIR or the model_dir argument).
+ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
+
+
+def default_device():
+    """cuda if available, else Apple Metal (mps), else cpu."""
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+def read_mp4(path):
+    """All frames of an MP4 as a uint8 array (T, H, W, 3) in RGB, and the
+    frame rate. OpenCV is used because torchvision's video reader was removed
+    in recent releases."""
+    cap = cv2.VideoCapture(str(path))
+    if not cap.isOpened():
+        raise ValueError(f"cannot open video {path}")
+    fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
+    frames = []
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+    cap.release()
+    if not frames:
+        raise ValueError(f"no frames decoded from {path}")
+    return np.stack(frames), fps
+
+
 class EchoPrime:
-    def __init__(self, device=None, lang='en'):
+    def __init__(self, device=None, lang='en', model_dir=None, load_candidates=True):
         """
         Initialize EchoPrime
         
         Args:
-            device: Device PyTorch cpu or cuda, it will automatically use cuda if available
+            device: torch device or name ("cuda", "mps", "cpu"); by default cuda if
+                    available, else mps (Apple Silicon), else cpu
             lang (str): language ('en' for english, 'it' for italian) - default to english
+            model_dir: folder holding weights/ and candidates_data/ (the unzipped
+                       model_data.zip); default $ECHOPRIME_MODEL_DIR, else ./model_data
+            load_candidates: load the 2.4 GB candidate-report embeddings needed by
+                       generate_report / predict_metrics; False for view
+                       classification and video embedding only
         """
 
         # load language specific files
         utils.initialize_language(lang)
         
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        checkpoint = torch.load("model_data/weights/echo_prime_encoder.pt",map_location=device)
+        device = torch.device(device) if device is not None else default_device()
+        model_dir = Path(model_dir or os.environ.get("ECHOPRIME_MODEL_DIR", "model_data"))
+        if not (model_dir / "weights").is_dir():
+            raise FileNotFoundError(
+                f"EchoPrime weights not found under {model_dir} — download and unzip "
+                "model_data.zip (see README) or pass model_dir / set ECHOPRIME_MODEL_DIR")
+        self.model_dir = model_dir
+        checkpoint = torch.load(model_dir / "weights" / "echo_prime_encoder.pt",map_location=device)
         echo_encoder = torchvision.models.video.mvit_v2_s()
         echo_encoder.head[-1] = torch.nn.Linear(echo_encoder.head[-1].in_features, 512)
         echo_encoder.load_state_dict(checkpoint)
@@ -47,7 +91,7 @@ class EchoPrime:
         for param in echo_encoder.parameters():
             param.requires_grad = False
             
-        vc_state_dict = torch.load("model_data/weights/view_classifier.pt")
+        vc_state_dict = torch.load(model_dir / "weights" / "view_classifier.pt",map_location=device)
         view_classifier = torchvision.models.convnext_base()
         view_classifier.classifier[-1] = torch.nn.Linear(
             view_classifier.classifier[-1].in_features, 11
@@ -70,19 +114,33 @@ class EchoPrime:
         self.lang = lang
 
         # load MIL weights per section
-        self.MIL_weights = pd.read_csv("assets/MIL_weights.csv")
+        self.MIL_weights = pd.read_csv(ASSETS_DIR / "MIL_weights.csv")
         self.non_empty_sections=self.MIL_weights['Section']
         self.section_weights=self.MIL_weights.iloc[:,1:].to_numpy()
     
-        # Load candidate reports
-        self.candidate_studies=list(pd.read_csv("model_data/candidates_data/candidate_studies.csv")['Study'])
-        candidate_embeddings_p1=torch.load("model_data/candidates_data/candidate_embeddings_p1.pt")
-        candidate_embeddings_p2=torch.load("model_data/candidates_data/candidate_embeddings_p2.pt")
+        self.section_to_phenotypes = pd.read_pickle(ASSETS_DIR / "section_to_phenotypes.pkl")
+        self._candidate_reports = None
+        if load_candidates:
+            self.load_candidates()
+
+    def load_candidates(self):
+        """Load the candidate-report embeddings and labels (about 2.4 GB) used by
+        generate_report and predict_metrics."""
+        cd = self.model_dir / "candidates_data"
+        self.candidate_studies=list(pd.read_csv(cd / "candidate_studies.csv")['Study'])
+        candidate_embeddings_p1=torch.load(cd / "candidate_embeddings_p1.pt",map_location="cpu")
+        candidate_embeddings_p2=torch.load(cd / "candidate_embeddings_p2.pt",map_location="cpu")
         self.candidate_embeddings=torch.cat((candidate_embeddings_p1,candidate_embeddings_p2),dim=0)
-        candidate_reports=pd.read_pickle("model_data/candidates_data/candidate_reports.pkl")
-        self.candidate_reports = [utils.phrase_decode(vec_phr) for vec_phr in tqdm(candidate_reports)]
-        self.candidate_labels = pd.read_pickle("model_data/candidates_data/candidate_labels.pkl")
-        self.section_to_phenotypes = pd.read_pickle("assets/section_to_phenotypes.pkl")
+        self.candidate_labels = pd.read_pickle(cd / "candidate_labels.pkl")
+
+    @property
+    def candidate_reports(self):
+        """The candidate reports as text, decoded on first use (generate_report
+        needs them; predict_metrics does not)."""
+        if self._candidate_reports is None:
+            candidate_reports=pd.read_pickle(self.model_dir / "candidates_data" / "candidate_reports.pkl")
+            self._candidate_reports = [utils.phrase_decode(vec_phr) for vec_phr in tqdm(candidate_reports)]
+        return self._candidate_reports
 
     def process_dicoms(self,INPUT):
         """
@@ -98,7 +156,8 @@ class EchoPrime:
                                             ready to be fed into EchoPrime.
         """
 
-        dicom_paths = glob.glob(f'{INPUT}/**/*.dcm',recursive=True)
+        import pydicom
+        dicom_paths = sorted(glob.glob(f'{INPUT}/**/*.dcm',recursive=True))
         stack_of_videos=[]
         for idx, dicom_path in tqdm(enumerate(dicom_paths),total=len(dicom_paths)):
             try:
@@ -153,13 +212,18 @@ class EchoPrime:
         
         return stack_of_videos
 
-    def process_mp4s(self,INPUT):
+    def process_mp4s(self,INPUT, return_paths=False):
         """
-        Reads MP4 video data from the specified folder and returns a tensor 
-        formatted for input into the EchoPrime model.
+        Reads MP4 video data from the specified folder (or list of files) and
+        returns a tensor formatted for input into the EchoPrime model.
 
         Args:
-            INPUT (str): Path to the folder containing MP4 files.
+            INPUT (str | list): Path to the folder containing MP4 files (searched
+                                recursively, in sorted order), or a list of MP4
+                                paths taken in the given order.
+            return_paths (bool): also return the list of paths that were read
+                                 successfully, in the order of the rows of the
+                                 returned tensor (unreadable files are skipped).
 
         Returns:
             stack_of_videos (torch.Tensor): A float tensor of shape  (N, 3, 16, 224, 224)
@@ -167,14 +231,15 @@ class EchoPrime:
                                             ready to be fed into EchoPrime.
         """
 
-        dicom_paths = glob.glob(f'{INPUT}/**/*.mp4',recursive=True)
+        if isinstance(INPUT, (str, os.PathLike)):
+            dicom_paths = sorted(glob.glob(f'{INPUT}/**/*.mp4',recursive=True))
+        else:
+            dicom_paths = [str(p) for p in INPUT]
         stack_of_videos=[]
+        read_paths=[]
         for idx, dicom_path in enumerate(dicom_paths):
             try:
-                # simple dicom_processing
-                pixels,_,metadata = torchvision.io.read_video(dicom_path)
-                fps=metadata['video_fps']
-                pixels=np.array(pixels)
+                pixels, fps = read_mp4(dicom_path)
 
                 #model specific preprocessing
                 x = np.zeros((len(pixels),224,224,3))
@@ -200,13 +265,18 @@ class EchoPrime:
 
                 start=0
                 stack_of_videos.append(x[:, start : ( start + self.frames_to_take) : self.frame_stride, : , : ])
+                read_paths.append(dicom_path)
 
             except Exception as e:
-                print("corrupt file")
+                print("corrupt file", dicom_path)
                 print(str(e))
 
+        if not stack_of_videos:
+            raise ValueError("no readable MP4 video found in the input")
         stack_of_videos=torch.stack(stack_of_videos)
 
+        if return_paths:
+            return stack_of_videos, read_paths
         return stack_of_videos
 
     def embed_videos(self,stack_of_videos):
@@ -222,7 +292,9 @@ class EchoPrime:
             stack_of_features (torch.Tensor) A float tensor of shape (N, 512)
                                             with latent embeddings corresponding to echo videos
         """
-        bin_size=50
+        # 50 videos at once suits a CUDA card; on Apple Metal or the CPU a big
+        # batch thrashes memory (27 clips: 93 s in one batch vs 17 s in eights)
+        bin_size=50 if self.device.type == "cuda" else 8
         n_bins=math.ceil(stack_of_videos.shape[0]/bin_size)
         stack_of_features_list=[]
         with torch.no_grad():
@@ -254,6 +326,7 @@ class EchoPrime:
 
         # visualize images and the assigned views
         if visualize:
+            import matplotlib.pyplot as plt
             print("Preprocessed and normalized video inputs")
             rows, cols = (len(view_list) // 12 + (len(view_list) % 9 > 0)), 12
             fig, axes = plt.subplots(rows, cols, figsize=(cols, rows))
@@ -423,8 +496,10 @@ class EchoPrime:
         return preds
 
 class EchoPrimeTextEncoder(torch.nn.Module):
-    def __init__(self,device="cuda"):
+    def __init__(self,device=None):
         super().__init__()
+        import transformers
+        device = torch.device(device) if device is not None else default_device()
         self.device=device
         config = transformers.AutoConfig.from_pretrained("microsoft/BiomedNLP-BiomedBERT-base-uncased-abstract")
         self.backbone = transformers.AutoModelForMaskedLM.from_config(config)

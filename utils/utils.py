@@ -6,10 +6,11 @@ import torchvision
 from pathlib import Path
 import numpy as np
 import cv2
-import pydicom as dicom
 import torch
 
-with open("assets/per_section.json", encoding="utf-8") as f:
+ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
+
+with open(ASSETS_DIR / "per_section.json", encoding="utf-8") as f:
     json_data = json.load(f)
 
 _ybr_to_rgb_lut = None
@@ -64,11 +65,11 @@ def initialize_language(lang='en'):
     global phrases_per_section_list, phrases_per_section_list_org, regex_per_section
     
     if lang == 'en':
-        phrases_file = "assets/all_phr.json"
+        phrases_file = ASSETS_DIR / "all_phr.json"
     elif lang == 'it':
-        phrases_file = "assets/all_phr_it.json"
+        phrases_file = ASSETS_DIR / "all_phr_it.json"
     elif lang == 'bs':
-        phrases_file = "assets/all_phr_bs.json"
+        phrases_file = ASSETS_DIR / "all_phr_bs.json"
     # add your translated file here
     #elif lang == 'your_language_code':
     #    phrases_file = "assets/all_phr_{your_language_code}.json"
@@ -460,6 +461,7 @@ def get_ybr_to_rgb_lut(save_lut=True):
     # else generate lut
     a = np.arange(2 ** 8, dtype=np.uint8)
     ybr = np.concatenate(np.broadcast_arrays(a[:, None, None, None], a[None, :, None, None], a[None, None, :, None]), axis=-1)
+    import pydicom as dicom
     _ybr_to_rgb_lut = dicom.pixel_data_handlers.util.convert_color_space(ybr, 'YBR_FULL', 'RGB')
     if save_lut:
         np.save(lut_path, _ybr_to_rgb_lut)
