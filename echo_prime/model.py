@@ -57,10 +57,11 @@ def read_mp4(path):
 
 
 class EchoPrime:
-    def __init__(self, device=None, lang='en', model_dir=None, load_candidates=True):
+    def __init__(self, device=None, lang='en', model_dir=None, load_candidates=True,
+                 frame_sampling="first32"):
         """
         Initialize EchoPrime
-        
+
         Args:
             device: torch device or name ("cuda", "mps", "cpu"); by default cuda if
                     available, else mps (Apple Silicon), else cpu
@@ -70,7 +71,18 @@ class EchoPrime:
             load_candidates: load the 2.4 GB candidate-report embeddings needed by
                        generate_report / predict_metrics; False for view
                        classification and video embedding only
+            frame_sampling: which 16 frames of an MP4 the encoder sees
+                       "first32" — every 2nd of the first 32 frames, whatever the
+                                  frame rate (the original behaviour)
+                       "fps"     — spaced in time as at the training frame rate
+                                  (25 fps) using the clip's own fps; a clip too short
+                                  for that is padded with blank frames (upstream's
+                                  dynamically_adjust_fps)
+                       "fps_fit" — the same spacing, squeezed to fit inside a clip
+                                  that is too short for it, so no blank frames
         """
+        if frame_sampling not in ("first32", "fps", "fps_fit"):
+            raise ValueError(f"frame_sampling must be first32, fps or fps_fit, not {frame_sampling!r}")
 
         # load language specific files
         utils.initialize_language(lang)
@@ -107,6 +119,8 @@ class EchoPrime:
         self.view_classifier = view_classifier
         self.frames_to_take=32
         self.frame_stride=2
+        self.frame_sampling=frame_sampling
+        self.train_fps=25  # average frame rate of the training data
         self.video_size=224
         self.mean = torch.tensor([29.110628, 28.076836, 29.096405]).reshape(3, 1, 1, 1)
         self.std = torch.tensor([47.989223, 46.456997, 47.20083]).reshape(3, 1, 1, 1)
@@ -212,6 +226,35 @@ class EchoPrime:
         
         return stack_of_videos
 
+    def frame_indices(self, n_frames, fps=None):
+        """Indices of the frames_to_take // frame_stride (16) frames the encoder
+        sees, per self.frame_sampling. An index at or past n_frames is a blank
+        frame (the original padding)."""
+        n_out = self.frames_to_take // self.frame_stride
+        step = float(self.frame_stride)
+        if self.frame_sampling in ("fps", "fps_fit") and fps:
+            step = self.frame_stride * fps / self.train_fps
+            if self.frame_sampling == "fps_fit" and n_frames > 1:
+                step = min(step, (n_frames - 1) / (n_out - 1))
+        return torch.round(torch.arange(n_out) * step).long().tolist()
+
+    def video_tensor(self, pixels, fps=None):
+        """One clip (T, H, W, 3 uint8 RGB) → the (3, 16, 224, 224) normalised
+        tensor the encoder takes. Only the sampled frames are cropped and scaled;
+        frames past the end of the clip are left blank (zero after normalising),
+        exactly as the original padding did."""
+        idx = self.frame_indices(len(pixels), fps)
+        x = np.zeros((len(idx), self.video_size, self.video_size, 3), dtype=np.float32)
+        for j, i in enumerate(idx):
+            if i < len(pixels):
+                x[j] = utils.crop_and_scale(pixels[i])
+        x = torch.as_tensor(x, dtype=torch.float).permute([3, 0, 1, 2])
+        x.sub_(self.mean).div_(self.std)
+        for j, i in enumerate(idx):
+            if i >= len(pixels):
+                x[:, j] = 0
+        return x
+
     def process_mp4s(self,INPUT, return_paths=False):
         """
         Reads MP4 video data from the specified folder (or list of files) and
@@ -240,31 +283,7 @@ class EchoPrime:
         for idx, dicom_path in enumerate(dicom_paths):
             try:
                 pixels, fps = read_mp4(dicom_path)
-
-                #model specific preprocessing
-                x = np.zeros((len(pixels),224,224,3))
-                for i in range(len(x)):
-                    x[i] = utils.crop_and_scale(pixels[i])
-
-                x = torch.as_tensor(x, dtype=torch.float).permute([3,0,1,2])
-                # normalize
-                x.sub_(self.mean).div_(self.std)
-
-                ## if not enough frames add padding
-                if x.shape[1] < self.frames_to_take:
-                    padding = torch.zeros(
-                    (
-                        3,
-                        self.frames_to_take - x.shape[1],
-                        self.video_size,
-                        self.video_size,
-                    ),
-                    dtype=torch.float,
-                    )
-                    x = torch.cat((x, padding), dim=1)
-
-                start=0
-                stack_of_videos.append(x[:, start : ( start + self.frames_to_take) : self.frame_stride, : , : ])
+                stack_of_videos.append(self.video_tensor(pixels, fps))
                 read_paths.append(dicom_path)
 
             except Exception as e:
